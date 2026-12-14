@@ -79,6 +79,7 @@ def worker_main(worker_id, in_queue, out_queue, cells):
     audit = {
         "negative_values": 0,
         "avail_sec_gt_300": 0,
+        "avail_sec_lt_0": 0,
         "invalid_rows": 0,
         "unknown_cells": 0,
         "prb_out_of_range": 0,
@@ -150,8 +151,12 @@ def worker_main(worker_id, in_queue, out_queue, cells):
         if any(value < 0 for value in numeric_values):
             audit["negative_values"] += 1
             continue
+        if avail < 0:
+            audit["avail_sec_lt_0"] += 1
+            continue
         if avail > 300:
             audit["avail_sec_gt_300"] += 1
+            continue
 
         prb = None
         prb_text = str(row.get("prb_util") or "").strip()
@@ -183,6 +188,7 @@ def worker_main(worker_id, in_queue, out_queue, cells):
             "dl_bytes_total": dl,
             "prb_util": prb,
             "avail_sec": avail,
+            "rrc_conn": rrc,
         }
         heapq.heappush(candidate_heap, (ts, key))
 
@@ -447,6 +453,7 @@ def run_stream(kpi_path, cells_path, maintenance_path, workers, state_path):
     combined_audit = {
         "negative_values": 0,
         "avail_sec_gt_300": 0,
+        "avail_sec_lt_0": 0,
         "invalid_rows": 0,
         "unknown_cells": 0,
         "prb_out_of_range": 0,
@@ -494,6 +501,7 @@ def run_stream(kpi_path, cells_path, maintenance_path, workers, state_path):
             "dl_bytes_total": reading["dl_bytes_total"],
             "prb_util": reading["prb_util"],
             "avail_sec": reading["avail_sec"],
+            "rrc_conn": reading.get("rrc_conn"),
         }
 
     state = {}
@@ -612,9 +620,10 @@ def apply_late_feed(late_path, cells_path, maintenance_path, state_path):
             "dl_bytes_total": int(reading["dl_bytes_total"]),
             "prb_util": reading.get("prb_util"),
             "avail_sec": int(reading["avail_sec"]),
+            "rrc_conn": reading.get("rrc_conn"),
         }
 
-    stats = {"late_rows_processed": 0, "late_rows_added": 0, "late_rows_replaced": 0, "late_rows_ignored": 0, "charlie_prb_normalized": 0, "invalid_rows": 0}
+    stats = {"late_rows_processed": 0, "late_rows_added": 0, "late_rows_replaced": 0, "late_rows_ignored": 0, "charlie_prb_normalized": 0, "invalid_rows": 0, "negative_values": 0, "avail_sec_lt_0": 0, "avail_sec_gt_300": 0, "prb_out_of_range": 0}
     with open(late_path, "r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         for row in reader:
@@ -632,8 +641,19 @@ def apply_late_feed(late_path, cells_path, maintenance_path, state_path):
                 ingest_seq = int(str(row.get("ingest_seq") or "").strip())
                 dl = int(str(row.get("dl_bytes_total") or "").strip())
                 avail = int(str(row.get("avail_sec") or "").strip())
+                rrc_text = str(row.get("rrc_conn") or "").strip()
+                rrc = int(rrc_text) if rrc_text else None
             except Exception:
                 stats["invalid_rows"] += 1
+                continue
+            if dl < 0 or (rrc is not None and rrc < 0):
+                stats["negative_values"] += 1
+                continue
+            if avail < 0:
+                stats["avail_sec_lt_0"] += 1
+                continue
+            if avail > 300:
+                stats["avail_sec_gt_300"] += 1
                 continue
             prb = None
             prb_text = str(row.get("prb_util") or "").strip()
@@ -644,17 +664,19 @@ def apply_late_feed(late_path, cells_path, maintenance_path, state_path):
                         prb *= 100.0
                         stats["charlie_prb_normalized"] += 1
                     if not math.isfinite(prb) or prb < 0 or prb > 100:
+                        stats["prb_out_of_range"] += 1
                         prb = None
                 except Exception:
+                    stats["prb_out_of_range"] += 1
                     prb = None
 
             key = (cell_id, ts)
             old = readings.get(key)
             if old is None:
-                readings[key] = {"cell_id": cell_id, "ts": ts, "ingest_seq": ingest_seq, "dl_bytes_total": dl, "prb_util": prb, "avail_sec": avail}
+                readings[key] = {"cell_id": cell_id, "ts": ts, "ingest_seq": ingest_seq, "dl_bytes_total": dl, "prb_util": prb, "avail_sec": avail, "rrc_conn": rrc}
                 stats["late_rows_added"] += 1
             elif ingest_seq > old["ingest_seq"]:
-                readings[key] = {"cell_id": cell_id, "ts": ts, "ingest_seq": ingest_seq, "dl_bytes_total": dl, "prb_util": prb, "avail_sec": avail}
+                readings[key] = {"cell_id": cell_id, "ts": ts, "ingest_seq": ingest_seq, "dl_bytes_total": dl, "prb_util": prb, "avail_sec": avail, "rrc_conn": rrc}
                 stats["late_rows_replaced"] += 1
             else:
                 stats["late_rows_ignored"] += 1
@@ -672,6 +694,7 @@ def apply_late_feed(late_path, cells_path, maintenance_path, state_path):
             "dl_bytes_total": reading["dl_bytes_total"],
             "prb_util": reading["prb_util"],
             "avail_sec": reading["avail_sec"],
+            "rrc_conn": reading.get("rrc_conn"),
         }
 
     elapsed = time.perf_counter() - started
@@ -688,6 +711,7 @@ def apply_late_feed(late_path, cells_path, maintenance_path, state_path):
     }
     state["A6"] = result["total_traffic_gb"]
     state["A7"] = result["unplanned_incidents"]
+    state["total_traffic_bytes"] = result["total_traffic_bytes"]
     state["change_request"] = {"late_feed": str(late_path), "incident_threshold_intervals": 3, "stats": stats, "elapsed_seconds": round(elapsed, 3), "receipt": receipt}
     state["incidents_after_change"] = result["incidents"]
     state["timeline_grid"] = result["timeline_grid"]

@@ -60,7 +60,7 @@ The raw data is authoritative when the data dictionary and CSV disagree.
 | A6 Total traffic after late feed | 77,800.96 GB |
 | A7 Unplanned incidents with 3-down rule | 17 |
 
-The late feed added 78 readings and replaced 33 readings using highest `ingest_seq`. It normalized 56 `CHARLIE` PRB readings.
+The late feed added 78 readings and replaced 33 readings using highest `ingest_seq`. It normalized 56 `CHARLIE` PRB readings. Invalid timestamps, unknown cells, negative counters, availability outside 0–300, malformed numbers, and invalid PRB values are rejected with audit counts rather than crashing the pipeline.
 
 ## Throughput benchmarks
 
@@ -68,8 +68,8 @@ Exact values stored in `noc_state.json`:
 
 | Workers | Rows processed | Elapsed seconds | Rows/sec |
 |---|---:|---:|---:|
-| 1 | 278,475 | 16.107 | 17,288.92 |
-| 4 | 278,475 | 13.768 | 20,226.43 |
+| 1 | 278,475 | 10.006 | 27,830.25 |
+| 4 | 278,475 | 13.736 | 20,273.78 |
 
 ## What was cut
 

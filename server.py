@@ -2,8 +2,9 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 import csv
 import json
+import math
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -117,7 +118,7 @@ def sleeping_cells():
 def timelines():
     state = load_state()
     grid = state.get("timeline_grid", {})
-    cache = load_details_cache()
+    cache = require_details_cache()
     sites = {}
     for cell_id, meta in cache["cells"].items():
         sites.setdefault(meta["site_id"], []).append(cell_id)
@@ -146,7 +147,7 @@ def timelines():
 @app.get("/api/network-overview")
 def network_overview():
     state = load_state()
-    cache = load_details_cache()
+    cache = require_details_cache()
     grid = state.get("timeline_grid", {})
     counts = {"healthy": 0, "down": 0, "missing": 0, "decommissioned": 0}
     for states in grid.values():
@@ -178,7 +179,7 @@ def network_overview():
 @app.get("/api/traffic")
 def traffic():
     state = load_state()
-    cache = load_details_cache()
+    cache = require_details_cache()
     points = []
     for hour in sorted(cache["network_hourly"]):
         points.append({
@@ -196,7 +197,7 @@ def traffic():
 
 @app.get("/api/cell/{cell_id}")
 def cell_details(cell_id: str):
-    cache = load_details_cache()
+    cache = require_details_cache()
     if cell_id not in cache["details"]:
         return JSONResponse(status_code=404, content=contract({"detail": "Unknown cell_id", "handover_ref": HANDOVER_REF}))
     meta = cache["cells"][cell_id]
@@ -213,8 +214,8 @@ def cell_details(cell_id: str):
 UTC = timezone.utc
 IST = timezone(timedelta(hours=5, minutes=30))
 CELLS_FILE = BASE_DIR / "cells.csv"
-KPI_FILE = BASE_DIR / "kpi_5min.csv"
 _DETAIL_CACHE = None
+_DETAIL_CACHE_MTIME = None
 
 
 def parse_ts(value):
@@ -224,74 +225,84 @@ def parse_ts(value):
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
-        value = datetime.fromisoformat(text)
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=UTC)
-        return value.astimezone(UTC)
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
     except Exception:
         return None
 
 
 def load_details_cache():
-    global _DETAIL_CACHE
-    if _DETAIL_CACHE is not None:
+    global _DETAIL_CACHE, _DETAIL_CACHE_MTIME
+
+    if not STATE_FILE.exists():
+        raise RuntimeError("noc_state.json is missing; run the pipeline before starting the dashboard")
+    state_mtime = STATE_FILE.stat().st_mtime_ns
+    if _DETAIL_CACHE is not None and _DETAIL_CACHE_MTIME == state_mtime:
         return _DETAIL_CACHE
 
+    state = load_state()
+    merged = state.get("deduplicated_readings")
+    if not isinstance(merged, dict) or not merged:
+        raise RuntimeError("noc_state.json has no deduplicated_readings; run the base pipeline and optional late feed")
+
     cells = {}
+    if not CELLS_FILE.exists():
+        raise RuntimeError("cells.csv is missing")
     with CELLS_FILE.open("r", encoding="utf-8-sig", newline="") as handle:
         for row in csv.DictReader(handle):
             cell_id = row["cell_id"]
-            decomm = parse_ts(row.get("decommissioned_at"))
             cells[cell_id] = {
-                "site_id": row["site_id"], "vendor": row["vendor"], "cluster": row["cluster"],
-                "status": row["status"], "decommissioned_at": decomm,
+                "site_id": row["site_id"],
+                "vendor": row["vendor"],
+                "cluster": row["cluster"],
+                "status": row["status"],
+                "decommissioned_at": parse_ts(row.get("decommissioned_at")),
             }
 
+    axis = [parse_ts(ts) for ts in state.get("timeline_axis", [])]
     clean = {}
-    with KPI_FILE.open("r", encoding="utf-8-sig", newline="") as handle:
-        for row in csv.DictReader(handle):
-            cell_id = row.get("cell_id", "").strip()
-            ts = parse_ts(row.get("ts"))
-            if cell_id not in cells or ts is None:
-                continue
-            decomm = cells[cell_id]["decommissioned_at"]
-            if decomm is not None and ts >= decomm:
-                continue
-            try:
-                seq = int(row["ingest_seq"])
-            except Exception:
-                continue
-            key = (cell_id, ts)
-            old = clean.get(key)
-            if old is not None and seq <= old["seq"]:
-                continue
-            try:
-                dl = int(row["dl_bytes_total"])
-                avail = int(row["avail_sec"])
-                rrc = int(row["rrc_conn"] or 0)
-            except Exception:
-                continue
-            try:
-                prb = float(row["prb_util"]) if row.get("prb_util", "").strip() else None
-            except Exception:
-                prb = None
-            if prb is not None and cells[cell_id]["vendor"].upper() == "CHARLIE":
-                prb *= 100.0
-            if prb is not None and (prb < 0 or prb > 100):
-                prb = None
-            clean[key] = {"seq": seq, "dl": dl, "avail": avail, "prb": prb, "rrc": rrc}
-
     clean_by_cell = {}
+
+    for reading in merged.values():
+        if not isinstance(reading, dict):
+            continue
+        cell_id = str(reading.get("cell_id") or "").strip()
+        ts = parse_ts(reading.get("ts"))
+        if not cell_id or ts is None or cell_id not in cells:
+            continue
+        decomm = cells[cell_id]["decommissioned_at"]
+        if decomm is not None and ts >= decomm:
+            continue
+        try:
+            seq = int(reading["ingest_seq"])
+            dl = int(reading["dl_bytes_total"])
+            avail = int(reading["avail_sec"])
+            rrc = int(reading["rrc_conn"]) if reading.get("rrc_conn") is not None else None
+        except Exception:
+            continue
+        if dl < 0 or avail < 0 or avail > 300 or (rrc is not None and rrc < 0):
+            continue
+        prb = reading.get("prb_util")
+        try:
+            prb = float(prb) if prb is not None else None
+        except Exception:
+            prb = None
+        if prb is not None and (not math.isfinite(prb) or prb < 0 or prb > 100):
+            prb = None
+
+        key = (cell_id, ts)
+        old = clean.get(key)
+        if old is not None and seq <= old["seq"]:
+            continue
+        clean[key] = {"seq": seq, "dl": dl, "avail": avail, "prb": prb, "rrc": rrc}
+
     for (cell_id, ts), value in clean.items():
         clean_by_cell.setdefault(cell_id, []).append((ts, value))
 
-    state = load_state()
-    axis = state.get("timeline_axis", [])
-    parsed_axis = [parse_ts(ts) for ts in axis]
-    grid = state.get("timeline_grid", {})
     details = {}
     network_hourly = {}
-
     for cell_id, meta in cells.items():
         rows = sorted(clean_by_cell.get(cell_id, []), key=lambda item: item[0])
         previous = None
@@ -303,8 +314,7 @@ def load_details_cache():
             previous = dl
 
         cell_details = []
-        hourly = {}
-        for ts in parsed_axis:
+        for ts in axis:
             value = clean.get((cell_id, ts))
             if value is None:
                 status = "M"
@@ -314,18 +324,18 @@ def load_details_cache():
                 rrc = None
             else:
                 status = "D" if value["avail"] == 0 else "A"
-                if meta["decommissioned_at"] is not None and ts >= meta["decommissioned_at"]:
-                    status = "X"
                 traffic = traffic_by_ts.get(ts, 0)
                 avail = value["avail"]
                 prb = value["prb"]
                 rrc = value["rrc"]
+                if meta["decommissioned_at"] is not None and ts >= meta["decommissioned_at"]:
+                    status = "X"
             if meta["decommissioned_at"] is not None and ts >= meta["decommissioned_at"]:
                 status = "X"
-            ist = ts.astimezone(IST)
+            ist = ts.astimezone(IST) if ts is not None else None
             cell_details.append({
                 "ts": ts.isoformat().replace("+00:00", "Z") if ts else None,
-                "ist": ist.strftime("%Y-%m-%d %H:%M") if ts else None,
+                "ist": ist.strftime("%Y-%m-%d %H:%M") if ist else None,
                 "status": status,
                 "avail_sec": avail,
                 "traffic_bytes": traffic,
@@ -334,16 +344,16 @@ def load_details_cache():
             })
             if ts is not None:
                 hour = ts.replace(minute=0, second=0, microsecond=0)
-                hourly[hour] = hourly.get(hour, 0) + (traffic or 0)
-
+                network_hourly[hour] = network_hourly.get(hour, 0) + (traffic or 0)
         details[cell_id] = cell_details
-        for hour, traffic in hourly.items():
-            network_hourly[hour] = network_hourly.get(hour, 0) + traffic
 
-    _DETAIL_CACHE = {
-        "cells": cells,
-        "details": details,
-        "network_hourly": network_hourly,
-        "axis": parsed_axis,
-    }
+    _DETAIL_CACHE = {"cells": cells, "details": details, "network_hourly": network_hourly, "axis": axis}
+    _DETAIL_CACHE_MTIME = state_mtime
     return _DETAIL_CACHE
+
+
+def require_details_cache():
+    try:
+        return load_details_cache()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail={"error": str(exc), "handover_ref": HANDOVER_REF})
