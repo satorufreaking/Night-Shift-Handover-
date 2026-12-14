@@ -65,6 +65,9 @@ def overview():
         "A3": state.get("A3_unplanned_incidents"),
         "A4_pct": state.get("A4_mean_prb_pct"),
         "A5": state.get("A5_sleeping_cells", []),
+        "A6_gb": state.get("A6_total_traffic_gb"),
+        "A7": state.get("A7_unplanned_incidents"),
+        "receipt": state.get("receipt"),
         "summary": {
             "clean_readings": state.get("A1_clean_readings", 0),
             "total_traffic_gb": state.get("A2_total_traffic_gb", 0),
@@ -82,7 +85,8 @@ def overview():
 def incidents():
     state = load_state()
     result = []
-    for incident in state.get("incidents", []):
+    incidents_source = state.get("incidents_after_change", state.get("incidents", []))
+    for incident in incidents_source:
         def parse(text):
             return datetime.strptime(text, "%Y-%m-%d %H:%M")
         duration_minutes = 0
@@ -163,6 +167,9 @@ def network_overview():
         "A3": state.get("A3_unplanned_incidents"),
         "A4_pct": state.get("A4_mean_prb_pct"),
         "A5": state.get("A5_sleeping_cells", []),
+        "A6_gb": state.get("A6_total_traffic_gb"),
+        "A7": state.get("A7_unplanned_incidents"),
+        "receipt": state.get("receipt"),
         "benchmarks": state.get("benchmarks", {}),
         "handover_ref": HANDOVER_REF,
     })

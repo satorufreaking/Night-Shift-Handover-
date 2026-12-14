@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import zlib
+import hashlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -199,7 +200,7 @@ def merge_intervals(intervals):
     return [(start, end) for start, end in merged]
 
 
-def compute_results(cells, maintenance, readings, interval_start, interval_count):
+def compute_results(cells, maintenance, readings, interval_start, interval_count, incident_threshold=2):
     readings_by_cell = {}
     prb_values = []
     for (cell_id, ts), reading in readings.items():
@@ -252,14 +253,14 @@ def compute_results(cells, maintenance, readings, interval_start, interval_count
                 else:
                     if run_start is not None and run_end is not None:
                         end_exclusive = run_end + timedelta(minutes=5)
-                        if end_exclusive - run_start >= timedelta(minutes=10):
+                        if end_exclusive - run_start >= timedelta(minutes=incident_threshold * 5):
                             runs.append((run_start, end_exclusive))
                     run_start = ts
                     run_end = ts
             else:
                 if run_start is not None and run_end is not None:
                     end_exclusive = run_end + timedelta(minutes=5)
-                    if end_exclusive - run_start >= timedelta(minutes=10):
+                    if end_exclusive - run_start >= timedelta(minutes=incident_threshold * 5):
                         runs.append((run_start, end_exclusive))
                 run_start = None
                 run_end = None
@@ -267,7 +268,7 @@ def compute_results(cells, maintenance, readings, interval_start, interval_count
             previous_ts = ts
         if run_start is not None and run_end is not None:
             end_exclusive = run_end + timedelta(minutes=5)
-            if end_exclusive - run_start >= timedelta(minutes=10):
+            if end_exclusive - run_start >= timedelta(minutes=incident_threshold * 5):
                 runs.append((run_start, end_exclusive))
         if runs:
             cell_down_runs[cell_id] = runs
@@ -484,6 +485,17 @@ def run_stream(kpi_path, cells_path, maintenance_path, workers, state_path):
 
     benchmark = {"workers": workers, "rows_processed": total_rows, "elapsed_seconds": round(elapsed, 3), "rows_per_second": round(rows_per_second, 2)}
 
+    deduplicated_readings = {}
+    for (cell_id, ts), reading in readings.items():
+        deduplicated_readings[f"{cell_id}|{iso_utc(ts)}"] = {
+            "cell_id": cell_id,
+            "ts": iso_utc(ts),
+            "ingest_seq": reading["ingest_seq"],
+            "dl_bytes_total": reading["dl_bytes_total"],
+            "prb_util": reading["prb_util"],
+            "avail_sec": reading["avail_sec"],
+        }
+
     state = {}
     if state_path.exists():
         try:
@@ -516,6 +528,7 @@ def run_stream(kpi_path, cells_path, maintenance_path, workers, state_path):
         "timeline_axis": result["timeline_axis"],
         "timeline_grid": result["timeline_grid"],
         "timeline_dimensions": {"cells": len(result["timeline_grid"]), "intervals": interval_count},
+        "deduplicated_readings": deduplicated_readings,
     })
 
     state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -561,12 +574,139 @@ def main():
     parser.add_argument("--maintenance", default=str(resolve_default(base, "maintenance.csv")))
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--state", default=str(base / "noc_state.json"))
+    parser.add_argument("--apply-late", metavar="KPI_LATE_CSV")
     args = parser.parse_args()
 
     if args.workers < 1:
         parser.error("--workers must be at least 1")
 
+    if args.apply_late:
+        late_path = Path(args.apply_late)
+        if not late_path.is_absolute():
+            late_path = base / late_path
+        apply_late_feed(late_path, Path(args.cells), Path(args.maintenance), Path(args.state))
+        return
+
     run_stream(Path(args.kpi), Path(args.cells), Path(args.maintenance), args.workers, Path(args.state))
+
+
+def apply_late_feed(late_path, cells_path, maintenance_path, state_path):
+    started = time.perf_counter()
+    if not state_path.exists():
+        raise RuntimeError("noc_state.json is missing; run the base pipeline once first")
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if "deduplicated_readings" not in state:
+        raise RuntimeError("deduplicated_readings is missing; run the base pipeline once first")
+
+    cells = load_cells(cells_path)
+    maintenance = load_maintenance(maintenance_path)
+    readings = {}
+    for reading in state["deduplicated_readings"].values():
+        ts = parse_ts(reading["ts"])
+        if ts is None:
+            continue
+        readings[(reading["cell_id"], ts)] = {
+            "cell_id": reading["cell_id"],
+            "ts": ts,
+            "ingest_seq": int(reading["ingest_seq"]),
+            "dl_bytes_total": int(reading["dl_bytes_total"]),
+            "prb_util": reading.get("prb_util"),
+            "avail_sec": int(reading["avail_sec"]),
+        }
+
+    stats = {"late_rows_processed": 0, "late_rows_added": 0, "late_rows_replaced": 0, "late_rows_ignored": 0, "charlie_prb_normalized": 0, "invalid_rows": 0}
+    with open(late_path, "r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            stats["late_rows_processed"] += 1
+            cell_id = (row.get("cell_id") or "").strip()
+            ts = parse_ts(row.get("ts"))
+            if not cell_id or ts is None or cell_id not in cells:
+                stats["invalid_rows"] += 1
+                continue
+            decomm = cells[cell_id].get("decommissioned_at")
+            if decomm is not None and ts >= decomm:
+                stats["late_rows_ignored"] += 1
+                continue
+            try:
+                ingest_seq = int(str(row.get("ingest_seq") or "").strip())
+                dl = int(str(row.get("dl_bytes_total") or "").strip())
+                avail = int(str(row.get("avail_sec") or "").strip())
+            except Exception:
+                stats["invalid_rows"] += 1
+                continue
+            prb = None
+            prb_text = str(row.get("prb_util") or "").strip()
+            if prb_text:
+                try:
+                    prb = float(prb_text)
+                    if cells[cell_id]["vendor"] == "CHARLIE":
+                        prb *= 100.0
+                        stats["charlie_prb_normalized"] += 1
+                    if not math.isfinite(prb) or prb < 0 or prb > 100:
+                        prb = None
+                except Exception:
+                    prb = None
+
+            key = (cell_id, ts)
+            old = readings.get(key)
+            if old is None:
+                readings[key] = {"cell_id": cell_id, "ts": ts, "ingest_seq": ingest_seq, "dl_bytes_total": dl, "prb_util": prb, "avail_sec": avail}
+                stats["late_rows_added"] += 1
+            elif ingest_seq > old["ingest_seq"]:
+                readings[key] = {"cell_id": cell_id, "ts": ts, "ingest_seq": ingest_seq, "dl_bytes_total": dl, "prb_util": prb, "avail_sec": avail}
+                stats["late_rows_replaced"] += 1
+            else:
+                stats["late_rows_ignored"] += 1
+
+    interval_start = min((ts for _, ts in readings), default=datetime(2026, 12, 7, 0, 0, tzinfo=UTC))
+    interval_start = interval_start.replace(hour=0, minute=0, second=0, microsecond=0)
+    result = compute_results(cells, maintenance, readings, interval_start, 576, incident_threshold=3)
+
+    deduplicated_readings = {}
+    for (cell_id, ts), reading in readings.items():
+        deduplicated_readings[f"{cell_id}|{iso_utc(ts)}"] = {
+            "cell_id": cell_id,
+            "ts": iso_utc(ts),
+            "ingest_seq": reading["ingest_seq"],
+            "dl_bytes_total": reading["dl_bytes_total"],
+            "prb_util": reading["prb_util"],
+            "avail_sec": reading["avail_sec"],
+        }
+
+    elapsed = time.perf_counter() - started
+    receipt_payload = json.dumps({"A6": result["total_traffic_gb"], "A7": result["unplanned_incidents"]}, sort_keys=True).encode()
+    receipt = "NOC-" + hashlib.sha256(receipt_payload).hexdigest()[:12].upper()
+
+    state["handover_ref"] = "NOC-2009"
+    state["A6_total_traffic_gb"] = result["total_traffic_gb"]
+    state["A7_unplanned_incidents"] = result["unplanned_incidents"]
+    state["answers"] = {
+        **state.get("answers", {}),
+        "A6_gb": result["total_traffic_gb"],
+        "A7": result["unplanned_incidents"],
+    }
+    state["A6"] = result["total_traffic_gb"]
+    state["A7"] = result["unplanned_incidents"]
+    state["change_request"] = {"late_feed": str(late_path), "incident_threshold_intervals": 3, "stats": stats, "elapsed_seconds": round(elapsed, 3), "receipt": receipt}
+    state["incidents_after_change"] = result["incidents"]
+    state["timeline_grid"] = result["timeline_grid"]
+    state["timeline_axis"] = result["timeline_axis"]
+    state["timeline_dimensions"] = {"cells": len(result["timeline_grid"]), "intervals": 576}
+    state["sleeping_cell_suspects"] = result["sleeping_cells"]
+    state["A5_sleeping_cells"] = [item["cell_id"] for item in result["sleeping_cells"]]
+    state["deduplicated_readings"] = deduplicated_readings
+    state["receipt"] = receipt
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    print("\n=== Change Request A6–A7 ===")
+    print(f"A6 Total traffic after change: {result['total_traffic_gb']:.2f} GB")
+    print(f"A7 Unplanned incidents after change: {result['unplanned_incidents']}")
+    print(f"Receipt: {receipt}")
+    print("Late-feed audit:")
+    for key, value in stats.items():
+        print(f"  {key}: {value}")
+    print(f"Elapsed seconds: {elapsed:.3f}")
 
 
 if __name__ == "__main__":
