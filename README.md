@@ -45,3 +45,17 @@ Open `http://127.0.0.1:8000`.
 - No external database: `noc_state.json` is the persisted application state.
 - The canvas is a compact 480-row heatmap for the 576 intervals rather than a DOM element per cell.
 - The submitted data and computed `noc_state.json` are included for reproducibility.
+
+## Redesigned operations console
+
+The root dashboard is a professional NOC view with:
+
+- Real-time network health counts derived from the final interval timeline
+- Collapsible, searchable site timelines for all 480 cells
+- 48-hour, 24-hour, 6-hour, and detailed 5-minute zoom modes
+- Interval tooltips with UTC/IST, availability, traffic, PRB, and RRC data
+- Separate network and individual-cell traffic analytics
+- Incident search and planned/unplanned filtering
+- Day 1 versus Day 2 sleeping-cell evidence
+
+The original `index.html` remains available for reference at `static/index.html`; the active console is `static/redesign.html`.

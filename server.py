@@ -1,5 +1,6 @@
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
+import csv
 import json
 
 from fastapi import FastAPI, Request
@@ -50,7 +51,8 @@ async def enforce_handover_contract(request: Request, call_next):
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC_DIR / "index.html")
+    redesign = STATIC_DIR / "redesign.html"
+    return FileResponse(redesign if redesign.exists() else STATIC_DIR / "index.html")
 
 
 @app.get("/api/overview")
@@ -110,10 +112,231 @@ def sleeping_cells():
 @app.get("/api/timelines")
 def timelines():
     state = load_state()
+    grid = state.get("timeline_grid", {})
+    cache = load_details_cache()
+    sites = {}
+    for cell_id, meta in cache["cells"].items():
+        sites.setdefault(meta["site_id"], []).append(cell_id)
+    for site_id in sites:
+        sites[site_id].sort()
+
+    counts = {"healthy": 0, "down": 0, "missing": 0, "decommissioned": 0}
+    for cell_id, states in grid.items():
+        state_at_end = states[-1] if states else "M"
+        if state_at_end == "A": counts["healthy"] += 1
+        elif state_at_end == "D": counts["down"] += 1
+        elif state_at_end == "X": counts["decommissioned"] += 1
+        else: counts["missing"] += 1
+
     return contract({
-        "timeline_grid": state.get("timeline_grid", {}),
+        "timeline_grid": grid,
         "timeline_axis": state.get("timeline_axis", []),
         "timeline_dimensions": state.get("timeline_dimensions", {}),
         "sleeping_cells": state.get("A5_sleeping_cells", []),
+        "sites": sites,
+        "network_counts": counts,
         "handover_ref": HANDOVER_REF,
     })
+
+
+@app.get("/api/network-overview")
+def network_overview():
+    state = load_state()
+    cache = load_details_cache()
+    grid = state.get("timeline_grid", {})
+    counts = {"healthy": 0, "down": 0, "missing": 0, "decommissioned": 0}
+    for states in grid.values():
+        state_at_end = states[-1] if states else "M"
+        if state_at_end == "A": counts["healthy"] += 1
+        elif state_at_end == "D": counts["down"] += 1
+        elif state_at_end == "X": counts["decommissioned"] += 1
+        else: counts["missing"] += 1
+    return contract({
+        "total_cells": len(cache["cells"]),
+        "healthy_cells": counts["healthy"],
+        "down_cells": counts["down"],
+        "missing_readings": counts["missing"],
+        "decommissioned_cells": counts["decommissioned"],
+        "sleeping_cell_count": len(state.get("A5_sleeping_cells", [])),
+        "A1": state.get("A1_clean_readings"),
+        "A2_gb": state.get("A2_total_traffic_gb"),
+        "A3": state.get("A3_unplanned_incidents"),
+        "A4_pct": state.get("A4_mean_prb_pct"),
+        "A5": state.get("A5_sleeping_cells", []),
+        "benchmarks": state.get("benchmarks", {}),
+        "handover_ref": HANDOVER_REF,
+    })
+
+
+@app.get("/api/traffic")
+def traffic():
+    state = load_state()
+    cache = load_details_cache()
+    points = []
+    for hour in sorted(cache["network_hourly"]):
+        points.append({
+            "utc": hour.isoformat().replace("+00:00", "Z"),
+            "ist": hour.astimezone(IST).strftime("%Y-%m-%d %H:%M"),
+            "traffic_bytes": cache["network_hourly"][hour],
+        })
+    return contract({
+        "network_hourly": points,
+        "total_traffic_bytes": state.get("total_traffic_bytes", 0),
+        "sleeping_cells": state.get("A5_sleeping_cells", []),
+        "handover_ref": HANDOVER_REF,
+    })
+
+
+@app.get("/api/cell/{cell_id}")
+def cell_details(cell_id: str):
+    cache = load_details_cache()
+    if cell_id not in cache["details"]:
+        return JSONResponse(status_code=404, content=contract({"detail": "Unknown cell_id", "handover_ref": HANDOVER_REF}))
+    meta = cache["cells"][cell_id]
+    return contract({
+        "cell_id": cell_id,
+        "site_id": meta["site_id"],
+        "vendor": meta["vendor"],
+        "cluster": meta["cluster"],
+        "intervals": cache["details"][cell_id],
+        "handover_ref": HANDOVER_REF,
+    })
+
+
+UTC = timezone.utc
+IST = timezone(timedelta(hours=5, minutes=30))
+CELLS_FILE = BASE_DIR / "cells.csv"
+KPI_FILE = BASE_DIR / "kpi_5min.csv"
+_DETAIL_CACHE = None
+
+
+def parse_ts(value):
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        value = datetime.fromisoformat(text)
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+    except Exception:
+        return None
+
+
+def load_details_cache():
+    global _DETAIL_CACHE
+    if _DETAIL_CACHE is not None:
+        return _DETAIL_CACHE
+
+    cells = {}
+    with CELLS_FILE.open("r", encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            cell_id = row["cell_id"]
+            decomm = parse_ts(row.get("decommissioned_at"))
+            cells[cell_id] = {
+                "site_id": row["site_id"], "vendor": row["vendor"], "cluster": row["cluster"],
+                "status": row["status"], "decommissioned_at": decomm,
+            }
+
+    clean = {}
+    with KPI_FILE.open("r", encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            cell_id = row.get("cell_id", "").strip()
+            ts = parse_ts(row.get("ts"))
+            if cell_id not in cells or ts is None:
+                continue
+            decomm = cells[cell_id]["decommissioned_at"]
+            if decomm is not None and ts >= decomm:
+                continue
+            try:
+                seq = int(row["ingest_seq"])
+            except Exception:
+                continue
+            key = (cell_id, ts)
+            old = clean.get(key)
+            if old is not None and seq <= old["seq"]:
+                continue
+            try:
+                dl = int(row["dl_bytes_total"])
+                avail = int(row["avail_sec"])
+                rrc = int(row["rrc_conn"] or 0)
+            except Exception:
+                continue
+            try:
+                prb = float(row["prb_util"]) if row.get("prb_util", "").strip() else None
+            except Exception:
+                prb = None
+            if prb is not None and cells[cell_id]["vendor"].upper() == "CHARLIE":
+                prb *= 100.0
+            if prb is not None and (prb < 0 or prb > 100):
+                prb = None
+            clean[key] = {"seq": seq, "dl": dl, "avail": avail, "prb": prb, "rrc": rrc}
+
+    clean_by_cell = {}
+    for (cell_id, ts), value in clean.items():
+        clean_by_cell.setdefault(cell_id, []).append((ts, value))
+
+    state = load_state()
+    axis = state.get("timeline_axis", [])
+    parsed_axis = [parse_ts(ts) for ts in axis]
+    grid = state.get("timeline_grid", {})
+    details = {}
+    network_hourly = {}
+
+    for cell_id, meta in cells.items():
+        rows = sorted(clean_by_cell.get(cell_id, []), key=lambda item: item[0])
+        previous = None
+        traffic_by_ts = {}
+        for ts, value in rows:
+            dl = value["dl"]
+            traffic = 0 if previous is None else (dl - previous if dl >= previous else dl)
+            traffic_by_ts[ts] = traffic
+            previous = dl
+
+        cell_details = []
+        hourly = {}
+        for ts in parsed_axis:
+            value = clean.get((cell_id, ts))
+            if value is None:
+                status = "M"
+                traffic = None
+                avail = None
+                prb = None
+                rrc = None
+            else:
+                status = "D" if value["avail"] == 0 else "A"
+                if meta["decommissioned_at"] is not None and ts >= meta["decommissioned_at"]:
+                    status = "X"
+                traffic = traffic_by_ts.get(ts, 0)
+                avail = value["avail"]
+                prb = value["prb"]
+                rrc = value["rrc"]
+            if meta["decommissioned_at"] is not None and ts >= meta["decommissioned_at"]:
+                status = "X"
+            ist = ts.astimezone(IST)
+            cell_details.append({
+                "ts": ts.isoformat().replace("+00:00", "Z") if ts else None,
+                "ist": ist.strftime("%Y-%m-%d %H:%M") if ts else None,
+                "status": status,
+                "avail_sec": avail,
+                "traffic_bytes": traffic,
+                "prb_pct": prb,
+                "rrc": rrc,
+            })
+            if ts is not None:
+                hour = ts.replace(minute=0, second=0, microsecond=0)
+                hourly[hour] = hourly.get(hour, 0) + (traffic or 0)
+
+        details[cell_id] = cell_details
+        for hour, traffic in hourly.items():
+            network_hourly[hour] = network_hourly.get(hour, 0) + traffic
+
+    _DETAIL_CACHE = {
+        "cells": cells,
+        "details": details,
+        "network_hourly": network_hourly,
+        "axis": parsed_axis,
+    }
+    return _DETAIL_CACHE
