@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NOC Shift Handover</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { background:#07111f; }
+    .glass { background:linear-gradient(145deg, rgba(15,27,46,.96), rgba(10,20,35,.96)); border:1px solid rgba(148,163,184,.12); }
+    .kpi-card { min-height:112px; }
+    canvas { image-rendering:pixelated; cursor:crosshair; }
+    .ticker { animation:ticker 18s linear infinite; }
+    @keyframes ticker { from { transform:translateX(100%)} to { transform:translateX(-100%)} }
+  </style>
+</head>
+<body class="text-slate-100 min-h-screen">
+  <div class="border-b border-slate-800 bg-slate-950/80">
+    <div class="max-w-[1600px] mx-auto px-5 py-3 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-3">
+        <div class="h-9 w-9 rounded-lg bg-cyan-400/15 border border-cyan-300/30 grid place-items-center text-cyan-300 font-bold">N</div>
+        <div><div class="text-lg font-semibold">NOC Shift Handover</div><div class="text-xs text-slate-400">Network Operations Console · 48 hours</div></div>
+      </div>
+      <div class="flex items-center gap-3 text-xs">
+        <span id="handoverBadge" class="rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1.5 text-cyan-300">handover_ref: loading</span>
+        <span id="throughputBadge" class="rounded-full border border-emerald-400/30 bg-emerald-400/10 px-3 py-1.5 text-emerald-300">-- rows/sec</span>
+      </div>
+    </div>
+  </div>
+
+  <main class="max-w-[1600px] mx-auto px-5 py-5 space-y-5">
+    <section id="kpis" class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3"></section>
+
+    <section class="glass rounded-xl p-4 overflow-hidden">
+      <div class="flex flex-wrap justify-between items-center gap-3 mb-3">
+        <div><h2 class="font-semibold">480-Cell × 576-Interval Map</h2><p class="text-xs text-slate-400">Each horizontal row is one cell · 576 × 5-minute intervals</p></div>
+        <div id="legend" class="flex gap-3 text-xs"></div>
+      </div>
+      <div class="relative overflow-auto border border-slate-800 rounded-lg bg-slate-950" style="max-height:560px">
+        <canvas id="timelineCanvas" width="1152" height="480" aria-label="Cell timeline map"></canvas>
+        <div id="tooltip" class="hidden absolute z-20 pointer-events-none rounded-md border border-slate-600 bg-slate-950 px-3 py-2 text-xs shadow-xl"></div>
+      </div>
+      <div class="mt-2 flex justify-between text-[11px] text-slate-500"><span id="startTime">Start</span><span>24-hour boundary</span><span id="endTime">End</span></div>
+    </section>
+
+    <div class="grid xl:grid-cols-[380px_1fr] gap-5">
+      <section class="glass rounded-xl p-4">
+        <div class="flex items-center justify-between"><h2 class="font-semibold">Sleeping-Cell Suspects</h2><span id="suspectCount" class="text-xs rounded-full bg-amber-400/10 text-amber-300 px-2 py-1">0</span></div>
+        <div id="sleepingPanel" class="mt-3 space-y-3"></div>
+      </section>
+
+      <section class="glass rounded-xl p-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+          <h2 class="font-semibold">Site Incidents</h2>
+          <div class="inline-flex rounded-lg border border-slate-700 p-1 text-xs">
+            <button class="filter-btn rounded px-3 py-1.5 bg-cyan-500 text-slate-950" data-filter="all">All</button>
+            <button class="filter-btn rounded px-3 py-1.5 text-slate-300" data-filter="unplanned">Unplanned Only</button>
+            <button class="filter-btn rounded px-3 py-1.5 text-slate-300" data-filter="planned">Planned Maintenance Only</button>
+          </div>
+        </div>
+        <div class="overflow-auto max-h-[430px]">
+          <table class="w-full text-sm">
+            <thead class="sticky top-0 bg-slate-900 text-slate-400 text-xs"><tr><th class="text-left p-3">Site</th><th class="text-left p-3">Affected cells</th><th class="text-left p-3">Start / End IST</th><th class="text-left p-3">Duration</th><th class="text-left p-3">Status</th><th class="text-left p-3">Ticket</th></tr></thead>
+            <tbody id="incidentRows"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+<script>
+const statusColors = {A:'#4ade80', D:'#fb7185', M:'#64748b', X:'#334155', Z:'#f59e0b'};
+const legendItems = [['A','Healthy'],['D','Down'],['M','Missing'],['X','Decommissioned'],['Z','Day 2 zero traffic']];
+let allIncidents=[];
+let timelineData=null;
+
+const gb = n => Number(n || 0).toLocaleString(undefined,{maximumFractionDigits:2,minimumFractionDigits:2});
+const bytesGb = n => (Number(n||0)/1e9).toFixed(2);
+
+function parseDuration(start,end){
+  const parse=s=>new Date(s.replace(' ','T')+':00Z');
+  return Math.max(0,Math.round((parse(end)-parse(start))/60000));
+}
+
+async function loadJson(url){
+  const response=await fetch(url); if(!response.ok) throw new Error(`${url}: ${response.status}`); return response.json();
+}
+
+function renderKpis(data){
+  document.getElementById('handoverBadge').textContent=`handover_ref: ${data.handover_ref}`;
+  document.getElementById('throughputBadge').textContent=`${Number(data.rows_per_second||0).toLocaleString()} rows/sec`;
+  const cards=[
+    ['A1 Clean Readings',Number(data.A1||0).toLocaleString(),'cyan'],
+    ['A2 Total Traffic',`${gb(data.A2_gb)} GB`,'sky'],
+    ['A3 Unplanned Incidents',Number(data.A3||0).toLocaleString(),'rose'],
+    ['A4 Mean PRB',`${gb(data.A4_pct)} %`,'amber'],
+    ['A5 Sleeping Cells',String((data.A5||[]).length),'emerald']
+  ];
+  document.getElementById('kpis').innerHTML=cards.map(([label,value,color])=>`
+    <article class="kpi-card glass rounded-xl p-4 flex flex-col justify-between">
+      <div class="text-xs uppercase tracking-wider text-slate-400">${label}</div>
+      <div class="mt-3 text-2xl font-bold text-${color}-300">${value}</div>
+      ${label==='A5 Sleeping Cells' ? `<div class="mt-1 text-xs text-slate-500">${(data.A5||[]).join(', ') || 'none'}</div>` : ''}
+    </article>`).join('');
+}
+
+function renderLegend(){
+  document.getElementById('legend').innerHTML=legendItems.map(([code,label])=>`<span class="flex items-center gap-1.5"><i class="h-2.5 w-2.5 rounded-sm" style="background:${statusColors[code]}"></i>${label}</span>`).join('');
+}
+
+function drawTimeline(data){
+  timelineData=data;
+  const canvas=document.getElementById('timelineCanvas');
+  const ctx=canvas.getContext('2d');
+  const grid=data.timeline_grid||{};
+  const axis=data.timeline_axis||[];
+  const cellIds=Object.keys(grid).sort();
+  const rows=480, cols=576;
+  canvas.width=1152; canvas.height=480;
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  const sleeping=new Set(data.sleeping_cells||[]);
+  const suspectZeroByCell=new Map();
+  (window.sleepingSuspects||[]).forEach(s=>{
+    const zero=new Set();
+    (s.evidence||[]).forEach(e=>zero.add(e.clock_hour));
+    suspectZeroByCell.set(s.cell_id,zero);
+  });
+
+  cellIds.forEach((cellId,rowIndex)=>{
+    const states=grid[cellId]||[];
+    const zeroHours=suspectZeroByCell.get(cellId);
+    for(let col=0;col<cols;col++){
+      let state=states[col]||'M';
+      if(zeroHours && axis[col]){
+        const hour=new Date(axis[col].replace('Z','+00:00')).getUTCHours();
+        const date=new Date(axis[col].replace('Z','+00:00'));
+        if(date.getUTCDate()===8 && zeroHours.has(hour) && state==='A') state='Z';
+      }
+      ctx.fillStyle=statusColors[state]||statusColors.M;
+      ctx.fillRect(col*2,rowIndex,2,1);
+    }
+  });
+
+  if(axis.length){
+    document.getElementById('startTime').textContent=axis[0].replace('T',' ').replace('Z',' UTC');
+    document.getElementById('endTime').textContent=axis[axis.length-1].replace('T',' ').replace('Z',' UTC');
+  }
+
+  canvas.onmousemove=e=>{
+    const rect=canvas.getBoundingClientRect();
+    const x=Math.floor((e.clientX-rect.left)*canvas.width/rect.width);
+    const y=Math.floor((e.clientY-rect.top)*canvas.height/rect.height);
+    const col=Math.floor(x/2); const row=y;
+    if(row<0||row>=rows||col<0||col>=cols) return;
+    const cellId=cellIds[row];
+    let state=(grid[cellId]||[])[col]||'M';
+    const zero=suspectZeroByCell.get(cellId); if(zero&&axis[col]){
+      const ts=new Date(axis[col].replace('Z','+00:00')); if(ts.getUTCDate()===8&&zero.has(ts.getUTCHours())&&state==='A') state='Z';
+    }
+    const names={A:'Healthy',D:'Down',M:'Missing',X:'Decommissioned',Z:'Day 2 zero traffic'};
+    const tip=document.getElementById('tooltip');
+    tip.innerHTML=`<strong>${cellId}</strong><br>${axis[col]||''}<br><span style="color:${statusColors[state]}">${names[state]}</span>`;
+    tip.classList.remove('hidden');
+    tip.style.left=`${Math.min(e.offsetX+12,canvas.offsetWidth-220)}px`; tip.style.top=`${Math.max(e.offsetY-10,8)}px`;
+  };
+  canvas.onmouseleave=()=>document.getElementById('tooltip').classList.add('hidden');
+}
+
+function renderSleeping(suspects){
+  window.sleepingSuspects=suspects;
+  document.getElementById('suspectCount').textContent=suspects.length;
+  const panel=document.getElementById('sleepingPanel');
+  if(!suspects.length){panel.innerHTML='<div class="text-sm text-slate-400">No sleeping-cell suspects detected.</div>';return;}
+  panel.innerHTML=suspects.map(s=>{
+    const evidence=s.evidence||[];
+    const rows=evidence.map(e=>`
+      <div class="grid grid-cols-[44px_1fr_1fr] gap-2 items-center text-xs py-1 border-t border-slate-800/70">
+        <div class="text-slate-400">${String(e.clock_hour).padStart(2,'0')}:00</div>
+        <div><span class="text-slate-500">Day 1</span><div class="text-sky-300">${bytesGb(e.day1_traffic_bytes)} GB</div></div>
+        <div><span class="text-slate-500">Day 2</span><div class="text-amber-300">${bytesGb(e.day2_traffic_bytes)} GB</div></div>
+      </div>`).join('');
+    return `<article class="rounded-lg border border-slate-800 bg-slate-950/40 p-3">
+      <div class="flex justify-between"><div><div class="font-semibold text-amber-300">${s.cell_id}</div><div class="text-xs text-slate-500">Site ${s.site_id} · ${s.vendor}</div></div><span class="text-xs rounded bg-amber-400/10 text-amber-300 px-2 py-1 h-fit">${s.sustained_zero_hours}h zero</span></div>
+      <div class="mt-2 grid grid-cols-[44px_1fr_1fr] text-[10px] uppercase text-slate-500"><span>Hour</span><span>Traffic</span><span>Traffic</span></div>${rows}
+    </article>`;
+  }).join('');
+}
+
+function renderIncidents(incidents){
+  allIncidents=incidents;
+  applyIncidentFilter(document.querySelector('.filter-btn.bg-cyan-500')?.dataset.filter||'all');
+}
+
+function applyIncidentFilter(filter){
+  const incidents=(allIncidents||[]).filter(i=>filter==='all'||(filter==='planned'&&i.planned)||(filter==='unplanned'&&!i.planned));
+  document.getElementById('incidentRows').innerHTML=incidents.length?incidents.map(i=>{
+    const duration=i.duration_minutes ?? parseDuration(i.start_ist,i.end_ist);
+    const tickets=(i.maintenance_tickets&&i.maintenance_tickets.length)?i.maintenance_tickets.join(', '):(i.maintenance||[]).map(m=>m.ticket).join(', ');
+    return `<tr class="border-t border-slate-800/80 hover:bg-slate-800/20"><td class="p-3 font-medium">${i.site_id}</td><td class="p-3 text-xs text-slate-300">${(i.cell_ids||[]).join(', ')}</td><td class="p-3 text-xs"><div>${i.start_ist}</div><div class="text-slate-500">→ ${i.end_ist}</div></td><td class="p-3">${duration} min</td><td class="p-3"><span class="rounded-full px-2 py-1 text-xs ${i.planned?'bg-sky-400/10 text-sky-300':'bg-rose-400/10 text-rose-300'}">${i.planned?'Planned':'Unplanned'}</span></td><td class="p-3 text-xs text-slate-400">${tickets||'—'}</td></tr>`;
+  }).join(''):`<tr><td colspan="6" class="p-6 text-center text-slate-500">No incidents match this filter.</td></tr>`;
+}
+
+async function boot(){
+  renderLegend();
+  try{
+    const [overview, incidents, sleeping, timelines]=await Promise.all([
+      loadJson('/api/overview'),loadJson('/api/incidents'),loadJson('/api/sleeping-cells'),loadJson('/api/timelines')
+    ]);
+    renderKpis(overview); renderIncidents(incidents.incidents||[]); renderSleeping(sleeping.sleeping_cell_suspects||[]); drawTimeline(timelines);
+  }catch(error){
+    document.getElementById('kpis').innerHTML=`<div class="col-span-full rounded-lg border border-rose-500/30 bg-rose-500/10 p-4 text-rose-300">Unable to load NOC state: ${error.message}</div>`;
+  }
+}
+
+document.querySelectorAll('.filter-btn').forEach(button=>button.addEventListener('click',()=>{
+  document.querySelectorAll('.filter-btn').forEach(b=>b.classList.remove('bg-cyan-500','text-slate-950')); button.classList.add('bg-cyan-500','text-slate-950'); applyIncidentFilter(button.dataset.filter);
+}));
+boot();
+</script>
+</body>
+</html>
