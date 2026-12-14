@@ -1,61 +1,96 @@
-NOC-6AFC9D01F456
+[PASTE YOUR RECEIPT HERE]
 
-# Night Shift Handover
+# NOC Shift Handover
 
-FastAPI + HTML5 Canvas console for cleaning 5-minute network KPI readings, finding site incidents and sleeping cells, and displaying a 48-hour 480-cell timeline.
+A FastAPI and HTML5 Canvas NOC operations console for 480 network cells across 48 hours.
 
-## Run
+## How to run from a clean clone
+
+### Windows PowerShell
 
 ```powershell
+git clone https://github.com/satorufreaking/Night-Shift-Handover-.git
+cd Night-Shift-Handover-
+
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install fastapi uvicorn
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+
 python pipeline.py --workers 1
 python pipeline.py --workers 4
-python -m uvicorn server:app --host 127.0.0.1 --port 8000
+python pipeline.py --apply-late kpi_late.csv
+
+uvicorn server:app --port 8000
 ```
 
-Open `http://127.0.0.1:8000`.
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000).
 
-## Data audit
+Every JSON response from `/api/*` includes the top-level contract field:
 
-- The data wins over the written dictionary: `CHARLIE` PRB readings were reported as 0–1 fractions even though PRB utilisation is 0–100%. The pipeline multiplies CHARLIE values by 100 before averaging.
-- No negative values, invalid rows, unknown cells, or `avail_sec > 300` readings were found in the processed dataset.
-- 43,503 CHARLIE PRB readings were normalized.
-- 5,469 duplicate replacements used a higher `ingest_seq`.
+```json
+{"handover_ref":"NOC-2009"}
+```
 
-## Results
+The late-feed command deliberately streams only `kpi_late.csv`; it loads the persisted deduplicated reading map from `noc_state.json` and does not read `kpi_5min.csv`.
 
-- A1 clean readings: 273,006
-- A2 traffic: 77,792.11 GB
-- A3 unplanned incidents: 19
-- A4 mean PRB: 42.17%
-- A5 sleeping cells: `MH9671-3`
+## Data dictionary findings
 
-## Benchmarks
+The raw data is authoritative when the data dictionary and CSV disagree.
+
+- `CHARLIE` reports `prb_util` as a decimal fraction in the `0.0–1.0` range, for example `0.1219`. That represents `12.19%`, not `0.1219%`. `ALPHA` and `BRAVO` report PRB in the normal `0–100` percentage scale.
+- The pipeline normalizes `CHARLIE` by multiplying `prb_util` by `100.0` before R7 averaging. Invalid or empty PRB values are excluded.
+- `kpi_5min.csv` and `kpi_late.csv` use UTC timestamps. `cells.csv` `decommissioned_at` values are also UTC. `maintenance.csv` `start_ist` and `end_ist` values are IST, so the pipeline converts UTC incidents to IST (`UTC + 05:30`) before planned-window matching.
+- Five cells are recorded as decommissioned and are excluded from post-decommission outage checks: `MH3664-2`, `MH2561-1`, `MH1068-3`, `MH4502-1`, and `MH7399-1`. Reading timestamps at or after their UTC decommission time are ignored for incident and traffic state.
+
+## Initial results
+
+| Answer | Result |
+|---|---:|
+| A1 Clean readings | 273,006 |
+| A2 Total traffic | 77,792.11 GB |
+| A3 Unplanned incidents | 19 |
+| A4 Mean PRB | 42.17% |
+| A5 Sleeping cells | `MH9671-3` |
+
+## Change-request results
+
+| Answer | Result |
+|---|---:|
+| A6 Total traffic after late feed | 77,800.96 GB |
+| A7 Unplanned incidents with 3-down rule | 17 |
+
+The late feed added 78 readings and replaced 33 readings using highest `ingest_seq`. It normalized 56 `CHARLIE` PRB readings.
+
+## Throughput benchmarks
+
+Exact values stored in `noc_state.json`:
 
 | Workers | Rows processed | Elapsed seconds | Rows/sec |
 |---|---:|---:|---:|
-| 1 | 278,475 | 16.664 | 16,711.23 |
-| 4 | 278,475 | 24.724 | 11,263.43 |
+| 1 | 278,475 | 16.107 | 17,288.92 |
+| 4 | 278,475 | 13.768 | 20,226.43 |
 
 ## What was cut
 
-- No authentication or login screen.
-- No external database: `noc_state.json` is the persisted application state.
-- The canvas is a compact 480-row heatmap for the 576 intervals rather than a DOM element per cell.
-- The submitted data and computed `noc_state.json` are included for reproducibility.
+To finish reliably within the three-hour assessment window:
 
-## Redesigned operations console
+- The bounded-memory Python heap watermark and JSON snapshot replace a disk-backed state store such as RocksDB or Kafka.
+- The dashboard uses a lightweight HTML/Canvas implementation instead of introducing a charting framework or build system.
+- Sleeping-cell detection uses deterministic evidence (`avail_sec == 300`, Day 1 busy traffic, sustained Day 2 zero traffic) rather than manual threshold sliders or a machine-learning model.
+- The 48-hour map is organized into collapsible site lanes instead of compressing all 480 cells into one unreadable canvas.
+- Automated alert paging, webhooks, authentication, historical database retention, and an event-stream collector are intentionally outside the current scope.
 
-The root dashboard is a professional NOC view with:
+## Repository and state files
 
-- Real-time network health counts derived from the final interval timeline
-- Collapsible, searchable site timelines for all 480 cells
-- 48-hour, 24-hour, 6-hour, and detailed 5-minute zoom modes
-- Interval tooltips with UTC/IST, availability, traffic, PRB, and RRC data
-- Separate network and individual-cell traffic analytics
-- Incident search and planned/unplanned filtering
+`kpi_5min.csv` and `kpi_late.csv` are below 50 MB and are therefore retained in this repository for reproducible submission. `.gitignore` excludes local virtual environments and Python cache files rather than project inputs. Tracked project files include `cells.csv`, `maintenance.csv`, `kpi_5min.csv`, `kpi_late.csv`, `pipeline.py`, `server.py`, `static/index.html`, `noc_state.json`, `requirements.txt`, and this README.
+
+## Dashboard capabilities
+
+- Site-grouped, searchable, collapsible 5-minute timelines
+- 48-hour, 24-hour, 6-hour, and detailed zoom views
+- Real availability, missing, down, and decommissioned interval colours
+- UTC/IST tooltips with availability, traffic, PRB, and RRC values
+- Network and individual-cell traffic charts
+- Incident filtering and site/cell search
 - Day 1 versus Day 2 sleeping-cell evidence
-
-The original `index.html` remains available for reference at `static/index.html`; the active console is `static/redesign.html`.
